@@ -13,6 +13,50 @@ Public (no admin token): POST /api/webhooks/shopify (HMAC-verified), GET /approv
 
 ---
 
+## 0. Run on your phone (Termux + Cloudflare Tunnel)
+
+Gemini does the live scans and audits (it is the only model here that searches the live web).
+A local model on the phone is not wired in.
+
+1. Install **Termux from F-Droid** (the Play Store version is outdated).
+2. In Termux:
+   ```bash
+   pkg install -y git
+   git clone https://github.com/dwaynebroussard67-art/forge-zero.git
+   cd forge-zero
+   git checkout arena/8beb97f2-forge-zero
+   bash scripts/termux-setup.sh
+   ```
+3. Fill in `.env` with `nano .env`: `GEMINI_API_KEY`, `AUTOPILOT_ADMIN_TOKEN`,
+   `SHOPIFY_WEBHOOK_SECRET`, `SHOPIFY_STORE`, and `APP_URL` (set in step 5).
+4. Start it with `npm start`. Run `termux-wake-lock` first, plug the phone in, and set
+   Android battery optimization for Termux to "Unrestricted". Otherwise Android kills it.
+5. Give it a public HTTPS address with Cloudflare Tunnel:
+   ```bash
+   pkg install -y cloudflared
+   ```
+   - **Quick tunnel (no account, testing only):** `cloudflared tunnel --url http://localhost:3000`
+     prints a random `https://….trycloudflare.com` address. It changes on every restart, so the
+     Shopify webhook breaks each time. Do not rely on this for money.
+   - **Stable tunnel (recommended):** needs a free Cloudflare account and a domain on Cloudflare.
+     ```bash
+     cloudflared tunnel login
+     cloudflared tunnel create forge-zero
+     cloudflared tunnel route dns forge-zero orders.YOURDOMAIN.com
+     cloudflared tunnel run --url http://localhost:3000 forge-zero
+     ```
+     Set `APP_URL=https://orders.YOURDOMAIN.com` in `.env`, restart `npm start`, then register the
+     webhook (see section 2).
+
+**Limits of running from a phone:**
+- The phone must be on, awake, and online. When it is off, Shopify cannot reach it. Shopify
+  retries failed webhooks for a limited time (about two days per its docs). Anything older
+  than that is lost and must be reconciled by hand from Shopify's order list.
+- Android may still stop Termux during updates or low-memory events. Check `npm start` each morning.
+- A phone is not a hosted server. For unattended 24/7 running, use section 1 (Fly / Render / Cloud Run).
+
+---
+
 ## 1. Deploy 24/7 with persistent storage
 
 Pick ONE. Do not use Vercel (its serverless model kills long processes and local disk).
