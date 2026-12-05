@@ -38,14 +38,22 @@ A local model on the phone is not wired in.
    - **Quick tunnel (no account, testing only):** `cloudflared tunnel --url http://localhost:3000`
      prints a random `https://….trycloudflare.com` address. It changes on every restart, so the
      Shopify webhook breaks each time. Do not rely on this for money.
-   - **Stable tunnel (recommended):** needs a free Cloudflare account and a domain on Cloudflare.
+   - **Stable tunnel (recommended):** needs a free Cloudflare account and your domain on Cloudflare.
+     Your domain (`forgemodedevelopment.com`) is registered at GoDaddy and its DNS is still at GoDaddy.
+     Before running the commands below:
+     1. In Cloudflare, add the site `forgemodedevelopment.com` (Free plan). Cloudflare copies the
+        existing DNS records. Check that the website record (currently an A record pointing to
+        `216.198.79.1`) is in the list. Add any records you need, such as email, before the next step.
+     2. In GoDaddy, Domain Settings -> Nameservers -> change to the two nameservers Cloudflare gives you.
+        Nameserver changes can take up to 24 hours to spread. Until then the old setup keeps working.
+     3. Confirm the site still loads before you continue.
      ```bash
      cloudflared tunnel login
      cloudflared tunnel create forge-zero
-     cloudflared tunnel route dns forge-zero orders.YOURDOMAIN.com
+     cloudflared tunnel route dns forge-zero orders.forgemodedevelopment.com
      cloudflared tunnel run --url http://localhost:3000 forge-zero
      ```
-     Set `APP_URL=https://orders.YOURDOMAIN.com` in `.env`, restart `npm start`, then register the
+     Set `APP_URL=https://orders.forgemodedevelopment.com` in `.env`, restart `npm start`, then register the
      webhook (see section 2).
 
 **Limits of running from a phone:**
