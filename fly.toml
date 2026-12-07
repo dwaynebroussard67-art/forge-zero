@@ -1,0 +1,34 @@
+# Forge Zero on Fly.io — one always-on machine + a persistent volume.
+# Setup (once):
+#   fly apps create forge-zero
+#   fly volumes create forge_zero_data --region dfw --size 1
+#   fly secrets set GEMINI_API_KEY=... SHOPIFY_STORE=... ...   (see AUTOPILOT.md)
+#   fly deploy
+# Secrets live in: Fly Dashboard -> your app -> Secrets (or `fly secrets set`).
+
+app = "forge-zero"
+primary_region = "dfw" # Dallas/Fort Worth — closest to Louisiana
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+  NODE_ENV = "production"
+  DATA_DIR = "/data" # pipeline.json lives on the volume
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"
+
+[[mounts]]
+  source = "forge_zero_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Keep the machine always on so AUTOPILOT_INTERVAL_MIN cycles run 24/7.
+  auto_stop_machines = false
+  auto_start_machines = true
+  min_machines_running = 1

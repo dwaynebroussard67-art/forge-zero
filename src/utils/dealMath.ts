@@ -1,3 +1,4 @@
+import { AS_IS_CLAUSE } from '../lib/lifecycle';
 import {
   BuyerFundingProgress,
   BuyerRecord,
@@ -509,5 +510,7 @@ export function buildBuyerAgreementText(deal: Deal): string {
     ``,
     `4. AUTOMATIC 100% FULL-REFUND GUARANTEE`,
     `If the batch is not fully funded within ${cfg.refundCutoffDays} calendar days of payment, OR if the supplier raises prices, runs out of stock, or fails to ship on time, Buyer may cancel for an immediate, no-questions-asked 100% refund of every dollar paid, returned to Buyer's original payment method within 1 business day.`,
+    ``,
+    AS_IS_CLAUSE,
   ].join('\n');
 }
