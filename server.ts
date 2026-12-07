@@ -5,15 +5,33 @@ import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
 import {
   parseGeminiOpportunitiesJson,
+  type ArbitrageOpportunity,
   type DealAuditResult,
   type GroundingSource,
+  type ScanProfile,
 } from './src/lib/arbitrage.ts';
+import { runCycle, DEFAULT_LIMITS, type DeliveryProvider } from './src/lib/autopilot.ts';
+import {
+  RuleViolation,
+  approveAndMarkOrdered,
+  confirmDelivery,
+  markLive,
+  markShipped,
+  recordBuyerPayment,
+  refund,
+  releaseFunds,
+} from './src/lib/lifecycle.ts';
+import { createPipelineStore } from './server/firestoreStore.ts';
+import { createDraftPreorder, registerOrderWebhook } from './server/shopify.ts';
+import { handleShopifyWebhook, verifyShopifySignature } from './server/shopifyWebhook.ts';
+import { sendFundedAlert } from './server/mailer.ts';
+import { createDeliveryProvider } from './server/tracking.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
-const GEMINI_MODEL = 'gemini-4-hydrogen';
+const PORT = Number(process.env.PORT) || 3000;
+const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -111,8 +129,187 @@ function parseAuditJson(rawText: string, sources: GroundingSource[]): DealAuditR
   };
 }
 
+
+async function scanForProfile(profile: ScanProfile): Promise<ArbitrageOpportunity[]> {
+  const ai = getGeminiClient();
+  if (!ai) throw new Error('GEMINI_API_KEY is not configured.');
+  const prompt = [
+    `Search the live web for real, current retail/online arbitrage opportunities matching: "${profile.query}".`,
+    profile.category && profile.category !== 'All Categories' ? `Focus category: ${profile.category}.` : '',
+    `Source markets to check: ${profile.sourceMarkets.join(', ')}.`,
+    `Primary resale target marketplace: ${profile.targetMarket}.`,
+    profile.maxBuyPrice > 0 ? `Keep source buy prices at or below $${profile.maxBuyPrice}.` : '',
+    `Prioritize spreads targeting at least ${profile.minRoiPct}% ROI after resale fees.`,
+    'Find 5 specific, real branded products (exact model numbers/SKUs when available) where current sale, clearance, open-box, or promo buy prices are meaningfully below current sold/market resale prices.',
+    'Return ONLY a valid JSON array inside a ```json code block. Each object MUST have these exact keys:',
+    '"title","sku","category","sourceMarket","sourcePrice"(number),"sourceUrl","targetMarket","targetPrice"(number),"targetUrl","shippingCost"(number),"demandVelocity"("High"|"Medium"|"Low"),"notes".',
+    'category must be one of "Electronics & Audio", "Home & Kitchen", "Collectibles & Lego", "Sneakers & Streetwear", "Tools & Hardware", "Gaming & Consoles", "Camera & Optics".',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL,
+    contents: prompt,
+    config: {
+      systemInstruction:
+        'You are a precision retail arbitrage research engine. Use Google Search to check real current prices. Return strictly valid JSON grounded in search results; never fabricate impossible spreads.',
+      tools: [{ googleSearch: {} }],
+    },
+  });
+  return parseGeminiOpportunitiesJson(
+    response.text ?? '',
+    extractGroundingSources(response),
+    profile.targetMarket
+  );
+}
+
+async function auditOpportunity(opp: ArbitrageOpportunity): Promise<DealAuditResult> {
+  const ai = getGeminiClient();
+  if (!ai) throw new Error('GEMINI_API_KEY is not configured.');
+  const prompt = [
+    `Perform a live arbitrage due-diligence audit for: ${opp.title} (${opp.category}).`,
+    `Planned Buy: $${opp.sourcePrice.toFixed(2)} at ${opp.sourceMarket}. Target Resale: $${opp.targetPrice.toFixed(2)} on ${opp.targetMarket}.`,
+    'Use Google Search to check current pricing, recent sold comps, brand gating, counterfeit/return risk, and sell-through speed.',
+    'Return ONLY a JSON object inside a ```json block with keys: "summary","riskFlags"(string[]),"demandNotes","suggestedListingTitle"(65-80 chars),"recommendedMaxBuy"(number, keeps 20%+ ROI).',
+  ].join('\n');
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL,
+    contents: prompt,
+    config: {
+      systemInstruction: 'You are a skeptical e-commerce arbitrage risk analyst. Verify live prices with Google Search.',
+      tools: [{ googleSearch: {} }],
+    },
+  });
+  return parseAuditJson(response.text ?? '', extractGroundingSources(response));
+}
+
+// Delivery is only ever confirmed from carrier data (AfterShip when
+// AFTERSHIP_API_KEY is set, otherwise manual-only => never auto-confirms).
+const deliveryProvider = createDeliveryProvider();
+
+function loadProfiles(): ScanProfile[] {
+  try {
+    const raw = process.env.AUTOPILOT_PROFILES_JSON;
+    if (raw) return JSON.parse(raw) as ScanProfile[];
+  } catch (e) {
+    console.error('AUTOPILOT_PROFILES_JSON is not valid JSON:', e);
+  }
+  return [];
+}
+
+function requireAdmin(req: express.Request, res: express.Response): boolean {
+  const token = process.env.AUTOPILOT_ADMIN_TOKEN?.trim();
+  if (!token || req.header('x-admin-token') !== token) {
+    res.status(401).json({ error: 'Admin token missing or wrong.' });
+    return false;
+  }
+  return true;
+}
+
+function num(v: unknown): number {
+  return Number(v);
+}
+
+function escHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+/** Standalone approval page linked from the funded email. No React needed. */
+function approvePageHtml(item: {
+  id: string; title: string; stage: string;
+  supplierUpfrontNeeded: number; buyerFundsCollected: number;
+  targetPrice: number; expectedNetProfit: number; roiPct: number;
+  sourceMarket: string; sourceUrl?: string; auditSummary: string; riskFlags: string[];
+  checks: { disclosedPreOrder: boolean; verifiedSupplierStock: boolean; ringFencedAccount: boolean };
+}, token: string): string {
+  const c = item.checks;
+  const allChecks = c.disclosedPreOrder && c.verifiedSupplierStock && c.ringFencedAccount;
+  const money = (n: number) => `$${n.toFixed(2)}`;
+  const checkRow = (key: string, label: string, done: boolean) => `
+    <label style="display:block;margin:6px 0">
+      <input type="checkbox" data-check="${key}" ${done ? 'checked' : ''}> ${label}
+    </label>`;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Approve supplier order — ${escHtml(item.title)}</title>
+<style>body{font-family:system-ui,sans-serif;max-width:640px;margin:24px auto;padding:0 16px;color:#0f172a}
+.card{border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin:12px 0}
+input[type=text]{width:100%;padding:8px;margin:4px 0 12px;border:1px solid #cbd5e1;border-radius:8px;box-sizing:border-box}
+button{background:#1d4ed8;color:#fff;border:0;padding:10px 18px;border-radius:8px;font-size:15px;cursor:pointer}
+button:disabled{background:#94a3b8;cursor:not-allowed}
+#msg{margin-top:12px;font-weight:600}</style></head>
+<body>
+<h1>Approve supplier order</h1>
+<div class="card">
+  <h2>${escHtml(item.title)}</h2>
+  <p>Stage: <strong>${escHtml(item.stage)}</strong></p>
+  <table cellpadding="4">
+    <tr><td>Supplier cost (needed)</td><td>${money(item.supplierUpfrontNeeded)}</td></tr>
+    <tr><td>Buyer funds collected (held)</td><td>${money(item.buyerFundsCollected)}</td></tr>
+    <tr><td>Resale price</td><td>${money(item.targetPrice)}</td></tr>
+    <tr><td>Expected net profit</td><td>${money(item.expectedNetProfit)}</td></tr>
+    <tr><td>ROI</td><td>${item.roiPct.toFixed(1)}%</td></tr>
+    <tr><td>Source</td><td>${escHtml(item.sourceMarket)}${item.sourceUrl ? ` — <a href="${escHtml(item.sourceUrl)}">link</a>` : ''}</td></tr>
+  </table>
+  <p>${escHtml(item.auditSummary)}</p>
+  <ul>${item.riskFlags.map((f) => `<li>${escHtml(f)}</li>`).join('')}</ul>
+</div>
+<div class="card">
+  <h3>Protection checks (all 3 required)</h3>
+  ${checkRow('disclosedPreOrder', 'Pre-order disclosed to buyer', c.disclosedPreOrder)}
+  ${checkRow('verifiedSupplierStock', 'Supplier stock verified', c.verifiedSupplierStock)}
+  ${checkRow('ringFencedAccount', 'Separate holding account in place', c.ringFencedAccount)}
+  <button id="saveChecks" type="button">Save checks</button>
+</div>
+<div class="card">
+  <h3>Place the supplier order yourself, then approve here</h3>
+  <label>Your name (required)<input type="text" id="approvedBy" autocomplete="name"></label>
+  <label>Supplier order reference (required)<input type="text" id="supplierOrderRef" placeholder="e.g. Best Buy order #123456789"></label>
+  <button id="approve" type="button" ${allChecks && item.stage === 'funded' ? '' : 'disabled'}>Approve &amp; mark ordered</button>
+  <div id="msg"></div>
+</div>
+<script>
+const TOKEN = ${JSON.stringify(token)};
+const ID = ${JSON.stringify(item.id)};
+const msg = document.getElementById('msg');
+async function post(action, body) {
+  const r = await fetch('/api/pipeline/' + ID + '/' + action, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-admin-token': TOKEN },
+    body: JSON.stringify(body),
+  });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(out.error || ('HTTP ' + r.status));
+  return out;
+}
+document.getElementById('saveChecks').onclick = async () => {
+  try {
+    const body = {};
+    document.querySelectorAll('[data-check]').forEach((el) => { body[el.dataset.check] = el.checked; });
+    await post('checks', body);
+    msg.textContent = 'Checks saved. Reloading…';
+    setTimeout(() => location.reload(), 600);
+  } catch (e) { msg.textContent = e.message; }
+};
+document.getElementById('approve').onclick = async () => {
+  try {
+    await post('ordered', {
+      approvedBy: document.getElementById('approvedBy').value,
+      supplierOrderRef: document.getElementById('supplierOrderRef').value,
+    });
+    msg.textContent = 'Approved. Supplier order recorded.';
+    document.getElementById('approve').disabled = true;
+  } catch (e) { msg.textContent = e.message; }
+};
+</script>
+</body></html>`;
+}
+
 async function startServer() {
   const app = express();
+  // Shopify webhooks need the RAW body for HMAC verification — parse before JSON.
+  app.use('/api/webhooks/shopify', express.raw({ type: 'application/json', limit: '1mb' }));
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -147,7 +344,7 @@ async function startServer() {
     if (!ai) {
       res.status(503).json({
         error:
-          'GEMINI_API_KEY is not configured on the server. Add it in your AI Studio Secrets panel to run live web arbitrage scans.',
+          'GEMINI_API_KEY is not configured on the server. Set it in your .env file to run live web arbitrage scans.',
       });
       return;
     }
@@ -246,7 +443,7 @@ async function startServer() {
     if (!ai) {
       res.status(503).json({
         error:
-          'GEMINI_API_KEY is not configured on the server. Add it in your AI Studio Secrets panel to run deep-dive audits.',
+          'GEMINI_API_KEY is not configured on the server. Set it in your .env file to run deep-dive audits.',
       });
       return;
     }
@@ -292,6 +489,150 @@ async function startServer() {
     }
   });
 
+
+  // ---------------- Autopilot ----------------
+  const store = await createPipelineStore();
+  const limits = {
+    maxNewDraftsPerCycle: Number(process.env.AUTOPILOT_MAX_DRAFTS_PER_CYCLE) || DEFAULT_LIMITS.maxNewDraftsPerCycle,
+    maxOpenItems: Number(process.env.AUTOPILOT_MAX_OPEN_ITEMS) || DEFAULT_LIMITS.maxOpenItems,
+    holdDaysAfterDelivery: Number(process.env.AUTOPILOT_HOLD_DAYS_AFTER_DELIVERY) || 0,
+  };
+  let cycleRunning = false;
+
+  async function cycle() {
+    if (cycleRunning) return { error: 'A cycle is already running.' };
+    cycleRunning = true;
+    try {
+      return await runCycle(loadProfiles(), {
+        scan: scanForProfile,
+        audit: (o) => auditOpportunity(o),
+        createDraft: createDraftPreorder,
+        delivery: deliveryProvider,
+        store,
+      }, limits);
+    } finally {
+      cycleRunning = false;
+    }
+  }
+
+  app.post('/api/autopilot/run', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    res.json(await cycle());
+  });
+
+  app.get('/api/pipeline', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    res.json({ items: store.all() });
+  });
+
+  // Owner actions. Every one goes through the rule checks in lifecycle.ts.
+  app.post('/api/pipeline/:id/:action', (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const item = store.get(req.params.id);
+    if (!item) { res.status(404).json({ error: 'Not found.' }); return; }
+    const b = (req.body ?? {}) as Record<string, unknown>;
+    const stageBefore = item.stage;
+    try {
+      switch (req.params.action) {
+        case 'live': markLive(item); break;
+        case 'payment': recordBuyerPayment(item, num(b.amount)); break;
+        case 'checks':
+          item.checks = {
+            disclosedPreOrder: Boolean(b.disclosedPreOrder ?? item.checks.disclosedPreOrder),
+            verifiedSupplierStock: Boolean(b.verifiedSupplierStock ?? item.checks.verifiedSupplierStock),
+            ringFencedAccount: Boolean(b.ringFencedAccount ?? item.checks.ringFencedAccount),
+          };
+          break;
+        case 'ordered': approveAndMarkOrdered(item, String(b.approvedBy ?? ''), String(b.supplierOrderRef ?? '')); break;
+        case 'shipped': markShipped(item, { carrier: String(b.carrier ?? ''), number: String(b.number ?? '') }); break;
+        case 'delivered': confirmDelivery(item, 'manual', limits.holdDaysAfterDelivery); break;
+        case 'release': releaseFunds(item); break;
+        case 'refund': refund(item, String(b.reason ?? 'owner decision')); break;
+        default: res.status(400).json({ error: 'Unknown action.' }); return;
+      }
+      store.save(item);
+      if (stageBefore !== 'funded' && item.stage === 'funded') {
+        void sendFundedAlert(item);
+      }
+      res.json({ item });
+    } catch (e) {
+      const status = e instanceof RuleViolation ? 409 : 500;
+      res.status(status).json({ error: e instanceof Error ? e.message : 'Failed.' });
+    }
+  });
+
+  // ---------------- Shopify webhook ----------------
+  // Paid Shopify orders record themselves as buyer payments (idempotent).
+  // No admin token here — Shopify signs with HMAC instead.
+  app.post('/api/webhooks/shopify', (req, res) => {
+    const secret = process.env.SHOPIFY_WEBHOOK_SECRET?.trim() ?? '';
+    const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
+    const hmac = req.header('x-shopify-hmac-sha256');
+    const topic = req.header('x-shopify-topic') ?? '';
+    const shop = req.header('x-shopify-shop-domain') ?? '';
+    const expectedShop = process.env.SHOPIFY_STORE?.trim() ?? '';
+
+    if (!secret || !verifyShopifySignature(raw, hmac, secret)) {
+      res.status(401).json({ error: 'Invalid webhook signature.' });
+      return;
+    }
+    if (expectedShop && shop && shop !== expectedShop) {
+      res.status(401).json({ error: 'Webhook from unexpected shop.' });
+      return;
+    }
+
+    let order: Record<string, unknown>;
+    try {
+      order = JSON.parse(raw.toString('utf8')) as Record<string, unknown>;
+    } catch {
+      res.status(400).json({ error: 'Invalid JSON.' });
+      return;
+    }
+
+    const result = handleShopifyWebhook(topic, order as never, store);
+    for (const item of result.newlyFunded) {
+      void sendFundedAlert(item);
+    }
+    res.json({ ok: true, ...result });
+  });
+
+  // One-time setup: subscribe Shopify to orders/paid + orders/cancelled.
+  app.post('/api/admin/register-webhook', async (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    const appUrl = process.env.APP_URL?.trim();
+    if (!appUrl) {
+      res.status(400).json({ error: 'APP_URL is not set. Set it to your public URL first.' });
+      return;
+    }
+    try {
+      const sub = await registerOrderWebhook(appUrl);
+      res.json({ ok: true, subscription: sub });
+    } catch (e) {
+      res.status(502).json({ error: e instanceof Error ? e.message : 'Webhook registration failed.' });
+    }
+  });
+
+  // ---------------- One-tap approve page (from the funded email) ----------------
+  app.get('/approve/:id', (req, res) => {
+    const token = process.env.AUTOPILOT_ADMIN_TOKEN?.trim() ?? '';
+    if (!token || req.query.token !== token) {
+      res.status(403).send('Forbidden.');
+      return;
+    }
+    const item = store.get(req.params.id);
+    if (!item) {
+      res.status(404).send('Not found.');
+      return;
+    }
+    res.type('html').send(approvePageHtml(item, token));
+  });
+
+  const everyMin = Number(process.env.AUTOPILOT_INTERVAL_MIN);
+  if (everyMin > 0) {
+    setInterval(() => { cycle().then((r) => console.log('[autopilot]', JSON.stringify(r))); }, everyMin * 60_000);
+    console.log(`Autopilot cycle every ${everyMin} min.`);
+  }
+
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
@@ -301,7 +642,9 @@ async function startServer() {
   } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      // allowedHosts: accept any Host header (needed behind proxies/previews).
+      // hmr: false — middleware mode has no HMR websocket of its own.
+      server: { middlewareMode: true, allowedHosts: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
