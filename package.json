@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "node --import tsx --test src/lib/arbitrage.test.ts src/utils/dealMath.test.ts"
+    "test": "node --import tsx --test src/lib/arbitrage.test.ts src/utils/dealMath.test.ts src/lib/autopilot.test.ts src/lib/lifecycle.test.ts server/shopifyWebhook.test.ts server/tracking.test.ts"
   },
   "dependencies": {
     "@google-cloud/firestore": "^9.4.1",
