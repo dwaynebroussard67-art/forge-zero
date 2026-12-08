@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI } from '@google/genai';
+import OpenAI from 'openai';
 import {
   parseGeminiOpportunitiesJson,
   type ArbitrageOpportunity,
@@ -31,58 +31,37 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+const OPENAI_MODEL = process.env.OPENAI_MODEL?.trim() || 'gpt-4o-mini';
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+function getOpenAIClient(): OpenAI | null {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_OPENAI_API_KEY') {
     return null;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return new OpenAI({ apiKey });
 }
 
-function extractGroundingSources(response: unknown): GroundingSource[] {
-  const res = response as {
-    candidates?: Array<{
-      groundingMetadata?: {
-        groundingChunks?: Array<{
-          web?: { uri?: string; title?: string };
-        }>;
-      };
-    }>;
-  };
-  const chunks = res?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+function extractGroundingSources(message: unknown): GroundingSource[] {
+  const annotations = (message as { annotations?: unknown[] })?.annotations ?? [];
   const seen = new Set<string>();
   const sources: GroundingSource[] = [];
 
-  for (const chunk of chunks) {
-    const uri = chunk?.web?.uri?.trim();
+  for (const ann of annotations) {
+    const citation = (ann as { url_citation?: { url?: string; title?: string } })?.url_citation;
+    const uri = citation?.url?.trim();
     if (!uri || seen.has(uri)) continue;
     seen.add(uri);
     sources.push({
       uri,
-      title: chunk?.web?.title?.trim() || new URL(uri).hostname,
+      title: citation?.title?.trim() || new URL(uri).hostname,
     });
   }
   return sources;
 }
 
-function extractSearchQueries(response: unknown): string[] {
-  const res = response as {
-    candidates?: Array<{
-      groundingMetadata?: {
-        webSearchQueries?: string[];
-      };
-    }>;
-  };
-  return res?.candidates?.[0]?.groundingMetadata?.webSearchQueries ?? [];
+function extractSearchQueries(_message: unknown): string[] {
+  // OpenAI's hosted web search does not expose the query list the way Gemini does.
+  return [];
 }
 
 function parseAuditJson(rawText: string, sources: GroundingSource[]): DealAuditResult {
@@ -131,8 +110,8 @@ function parseAuditJson(rawText: string, sources: GroundingSource[]): DealAuditR
 
 
 async function scanForProfile(profile: ScanProfile): Promise<ArbitrageOpportunity[]> {
-  const ai = getGeminiClient();
-  if (!ai) throw new Error('GEMINI_API_KEY is not configured.');
+  const ai = getOpenAIClient();
+  if (!ai) throw new Error('OPENAI_API_KEY is not configured.');
   const prompt = [
     `Search the live web for real, current retail/online arbitrage opportunities matching: "${profile.query}".`,
     profile.category && profile.category !== 'All Categories' ? `Focus category: ${profile.category}.` : '',
@@ -147,40 +126,49 @@ async function scanForProfile(profile: ScanProfile): Promise<ArbitrageOpportunit
   ]
     .filter(Boolean)
     .join('\n');
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: prompt,
-    config: {
-      systemInstruction:
-        'You are a precision retail arbitrage research engine. Use Google Search to check real current prices. Return strictly valid JSON grounded in search results; never fabricate impossible spreads.',
-      tools: [{ googleSearch: {} }],
-    },
+  const completion = await ai.chat.completions.create({
+    model: OPENAI_MODEL,
+    messages: [
+      {
+        role: 'system',
+        content:
+          'You are a precision retail arbitrage research engine. Use web search to check real current prices. Return strictly valid JSON grounded in search results; never fabricate impossible spreads.',
+      },
+      { role: 'user', content: prompt },
+    ],
+    tools: [{ type: 'web_search_preview' }] as any,
   });
+  const message = completion.choices[0]?.message;
   return parseGeminiOpportunitiesJson(
-    response.text ?? '',
-    extractGroundingSources(response),
+    message?.content ?? '',
+    extractGroundingSources(message),
     profile.targetMarket
   );
 }
 
 async function auditOpportunity(opp: ArbitrageOpportunity): Promise<DealAuditResult> {
-  const ai = getGeminiClient();
-  if (!ai) throw new Error('GEMINI_API_KEY is not configured.');
+  const ai = getOpenAIClient();
+  if (!ai) throw new Error('OPENAI_API_KEY is not configured.');
   const prompt = [
     `Perform a live arbitrage due-diligence audit for: ${opp.title} (${opp.category}).`,
     `Planned Buy: $${opp.sourcePrice.toFixed(2)} at ${opp.sourceMarket}. Target Resale: $${opp.targetPrice.toFixed(2)} on ${opp.targetMarket}.`,
-    'Use Google Search to check current pricing, recent sold comps, brand gating, counterfeit/return risk, and sell-through speed.',
+    'Use web search to check current pricing, recent sold comps, brand gating, counterfeit/return risk, and sell-through speed.',
     'Return ONLY a JSON object inside a ```json block with keys: "summary","riskFlags"(string[]),"demandNotes","suggestedListingTitle"(65-80 chars),"recommendedMaxBuy"(number, keeps 20%+ ROI).',
   ].join('\n');
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: prompt,
-    config: {
-      systemInstruction: 'You are a skeptical e-commerce arbitrage risk analyst. Verify live prices with Google Search.',
-      tools: [{ googleSearch: {} }],
-    },
+  const completion = await ai.chat.completions.create({
+    model: OPENAI_MODEL,
+    messages: [
+      {
+        role: 'system',
+        content:
+          'You are a skeptical e-commerce arbitrage risk analyst. Verify live market prices using web search and highlight real operational risks clearly.',
+      },
+      { role: 'user', content: prompt },
+    ],
+    tools: [{ type: 'web_search_preview' }] as any,
   });
-  return parseAuditJson(response.text ?? '', extractGroundingSources(response));
+  const message = completion.choices[0]?.message;
+  return parseAuditJson(message?.content ?? '', extractGroundingSources(message));
 }
 
 // Delivery is only ever confirmed from carrier data (AfterShip when
@@ -314,12 +302,12 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     const hasKey = Boolean(
-      process.env.GEMINI_API_KEY?.trim() && process.env.GEMINI_API_KEY?.trim() !== 'MY_GEMINI_API_KEY'
+      process.env.OPENAI_API_KEY?.trim() && process.env.OPENAI_API_KEY?.trim() !== 'MY_OPENAI_API_KEY'
     );
     res.json({
       ok: true,
-      model: GEMINI_MODEL,
-      geminiConfigured: hasKey,
+      model: OPENAI_MODEL,
+      openaiConfigured: hasKey,
     });
   });
 
@@ -340,11 +328,11 @@ async function startServer() {
       return;
     }
 
-    const ai = getGeminiClient();
+    const ai = getOpenAIClient();
     if (!ai) {
       res.status(503).json({
         error:
-          'GEMINI_API_KEY is not configured on the server. Set it in your .env file to run live web arbitrage scans.',
+          'OPENAI_API_KEY is not configured on the server. Set it in your .env file to run live web arbitrage scans.',
       });
       return;
     }
@@ -385,25 +373,29 @@ async function startServer() {
       .join('\n');
 
     try {
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are a precision retail and e-commerce arbitrage research engine. Use Google Search to check real current retail prices, clearance deals, and resale marketplace prices. Always return strictly valid JSON with realistic USD prices grounded in search results—never fabricate impossible spreads.',
-          tools: [{ googleSearch: {} }],
-        },
+      const response = await ai.chat.completions.create({
+        model: OPENAI_MODEL,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a precision retail and e-commerce arbitrage research engine. Use web search to check real current retail prices, clearance deals, and resale marketplace prices. Always return strictly valid JSON with realistic USD prices grounded in search results—never fabricate impossible spreads.',
+          },
+          { role: 'user', content: prompt },
+        ],
+        tools: [{ type: 'web_search_preview' }] as any,
       });
 
-      const rawText = response.text ?? '';
-      const groundingSources = extractGroundingSources(response);
-      const searchQueries = extractSearchQueries(response);
+      const message = response.choices[0]?.message;
+      const rawText = message?.content ?? '';
+      const groundingSources = extractGroundingSources(message);
+      const searchQueries = extractSearchQueries(message);
       const opportunities = parseGeminiOpportunitiesJson(rawText, groundingSources, targetMarket);
 
       if (opportunities.length === 0) {
         res.status(422).json({
           error:
-            'Gemini completed the web search but could not extract structured price spreads for that query. Try a more specific product line or brand.',
+            'OpenAI completed the web search but could not extract structured price spreads for that query. Try a more specific product line or brand.',
           groundingSources,
           searchQueries,
         });
@@ -417,10 +409,10 @@ async function startServer() {
         scannedAt: new Date().toISOString(),
       });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unexpected Gemini API error.';
-      console.error('[api/scan] Gemini search failed:', message);
+      const message = error instanceof Error ? error.message : 'Unexpected OpenAI API error.';
+      console.error('[api/scan] OpenAI search failed:', message);
       res.status(502).json({
-        error: `Gemini Search scan failed: ${message}`,
+        error: `OpenAI search scan failed: ${message}`,
       });
     }
   });
@@ -439,11 +431,11 @@ async function startServer() {
       return;
     }
 
-    const ai = getGeminiClient();
+    const ai = getOpenAIClient();
     if (!ai) {
       res.status(503).json({
         error:
-          'GEMINI_API_KEY is not configured on the server. Set it in your .env file to run deep-dive audits.',
+          'OPENAI_API_KEY is not configured on the server. Set it in your .env file to run deep-dive audits.',
       });
       return;
     }
@@ -455,7 +447,7 @@ async function startServer() {
       `Planned Buy: $${sourcePrice.toFixed(2)} at ${sourceMarket || 'Retail'}`,
       `Target Resale: $${targetPrice.toFixed(2)} on ${targetMarket}`,
       '',
-      'Use Google Search to check current retail pricing, recent sold comps, brand gating/IP complaint risk, counterfeit or return risks, and typical sell-through speed.',
+      'Use web search to check current retail pricing, recent sold comps, brand gating/IP complaint risk, counterfeit or return risks, and typical sell-through speed.',
       'Return ONLY a JSON object inside a ```json code block with these exact keys:',
       '- "summary": concise 2-3 sentence verdict on whether the spread is realistic right now (string)',
       '- "riskFlags": array of 2-4 concrete short risk warnings (e.g. brand gating, warranty transfer, bulky shipping, price race-to-bottom) (string[])',
@@ -467,24 +459,28 @@ async function startServer() {
       .join('\n');
 
     try {
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are a skeptical, quantitative e-commerce arbitrage risk analyst. Verify live market prices using Google Search and highlight real operational risks clearly.',
-          tools: [{ googleSearch: {} }],
+    const response = await ai.chat.completions.create({
+      model: OPENAI_MODEL,
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You are a skeptical, quantitative e-commerce arbitrage risk analyst. Verify live market prices using web search and highlight real operational risks clearly.',
         },
-      });
+        { role: 'user', content: prompt },
+      ],
+      tools: [{ type: 'web_search_preview' }] as any,
+    });
 
-      const groundingSources = extractGroundingSources(response);
-      const audit = parseAuditJson(response.text ?? '', groundingSources);
+    const message = response.choices[0]?.message;
+    const groundingSources = extractGroundingSources(message);
+    const audit = parseAuditJson(message?.content ?? '', groundingSources);
       res.json({ audit });
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unexpected Gemini API error.';
-      console.error('[api/analyze] Gemini audit failed:', message);
+      const message = error instanceof Error ? error.message : 'Unexpected OpenAI API error.';
+      console.error('[api/analyze] OpenAI audit failed:', message);
       res.status(502).json({
-        error: `Gemini deal audit failed: ${message}`,
+        error: `OpenAI deal audit failed: ${message}`,
       });
     }
   });
